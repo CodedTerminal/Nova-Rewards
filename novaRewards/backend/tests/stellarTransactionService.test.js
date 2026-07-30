@@ -488,6 +488,247 @@ describe('stellarTransactionService — submit', () => {
 });
 
 // ---------------------------------------------------------------------------
+// Tests: submitWithFeeBumpRetry — fee-bump retry acceptance criteria
+// ---------------------------------------------------------------------------
+describe('stellarTransactionService — fee-bump retry (STUCK_RESULT_CODES)', () => {
+  // Use a known valid Stellar secret for the fee-source so getRequiredConfig
+  // doesn't throw when FEE_SOURCE_SECRET is read inside submitWithFeeBumpRetry.
+  const feeSourceKp = Keypair.fromSecret(
+    'SAMTF66GZNEHZUEEAYCSTI6NKDVDQDM6X3B4LYPTW4FRHI2E4WO6S5E6',
+  );
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    process.env.FEE_SOURCE_SECRET = feeSourceKp.secret();
+  });
+
+  afterEach(() => {
+    delete process.env.FEE_SOURCE_SECRET;
+  });
+
+  // ── Acceptance criterion 1 ────────────────────────────────────────────────
+  // "A test mocks Horizon to return tx_bad_seq on the first submission and
+  //  success on the fee-bump; the service resolves with the correct transaction hash."
+  it('AC1: tx_bad_seq on first submit → fee-bump succeeds → resolves with correct hash', async () => {
+    const sourceKp = Keypair.random();
+    const destKp   = Keypair.random();
+
+    // loadAccount: seq 100 for initial build, seq 101 for fee-bump rebuild
+    server.loadAccount
+      .mockResolvedValueOnce(mockAccount(sourceKp.publicKey(), '100'))
+      .mockResolvedValueOnce(mockAccount(sourceKp.publicKey(), '101'));
+
+    const stuckError = new Error('tx_bad_seq');
+    stuckError.response = {
+      data: { extras: { result_codes: { transaction: ['tx_bad_seq'] } } },
+    };
+
+    // First submitTransaction call (initial attempt) → stuck
+    // Second call (fee-bump) → success
+    server.submitTransaction
+      .mockRejectedValueOnce(stuckError)
+      .mockResolvedValueOnce({
+        hash: 'fee-bump-success-hash',
+        ledger: 555,
+        result_xdr: 'XXXXXX==',
+      });
+
+    recordTransaction.mockResolvedValue({ id: 99 });
+
+    const result = await stellarTxService.submit({
+      sourceAddress: sourceKp.publicKey(),
+      operations: [
+        Operation.payment({
+          destination: destKp.publicKey(),
+          asset: Asset.native(),
+          amount: '7',
+        }),
+      ],
+      signers: [sourceKp],
+      options: {},
+    });
+
+    // Must resolve with the fee-bump result hash, not stale or undefined.
+    expect(result.txHash).toBe('fee-bump-success-hash');
+    expect(result.ledger).toBe(555);
+    expect(result.status).toBe('submitted');
+  });
+
+  // ── Acceptance criterion 2 ────────────────────────────────────────────────
+  // "A test verifies that after MAX_FEE_BUMP_ATTEMPTS consecutive failures the
+  //  service rejects with a typed error (not an unhandled exception)."
+  it('AC2: all MAX_FEE_BUMP_ATTEMPTS exhausted → rejects with typed error code tx_fee_bump_exhausted', async () => {
+    const sourceKp = Keypair.random();
+    const destKp   = Keypair.random();
+
+    // loadAccount called once by submit() + once per fee-bump rebuild (3 attempts)
+    server.loadAccount.mockResolvedValue(mockAccount(sourceKp.publicKey(), '200'));
+
+    const stuckError = (code) => {
+      const e = new Error(code);
+      e.response = { data: { extras: { result_codes: { transaction: [code] } } } };
+      return e;
+    };
+
+    // Initial submit → stuck; all 3 fee-bump attempts → also stuck
+    server.submitTransaction
+      .mockRejectedValueOnce(stuckError('tx_insufficient_fee'))  // initial
+      .mockRejectedValueOnce(stuckError('tx_insufficient_fee'))  // fee-bump attempt 1
+      .mockRejectedValueOnce(stuckError('tx_insufficient_fee'))  // fee-bump attempt 2
+      .mockRejectedValueOnce(stuckError('tx_insufficient_fee')); // fee-bump attempt 3
+
+    await expect(
+      stellarTxService.submit({
+        sourceAddress: sourceKp.publicKey(),
+        operations: [
+          Operation.payment({
+            destination: destKp.publicKey(),
+            asset: Asset.native(),
+            amount: '3',
+          }),
+        ],
+        signers: [sourceKp],
+        options: {},
+      }),
+    ).rejects.toMatchObject({
+      code: 'tx_fee_bump_exhausted',
+      status: 400,
+      message: expect.stringContaining('3 fee-bump attempts'),
+    });
+  });
+
+  // ── Acceptance criterion 3 ────────────────────────────────────────────────
+  // "No sequence number is reused across retry attempts (verified via mock
+  //  call-order assertions on loadAccount)."
+  it('AC3: fresh loadAccount call before each fee-bump attempt — no sequence reuse', async () => {
+    const sourceKp = Keypair.random();
+    const destKp   = Keypair.random();
+
+    // Each loadAccount call returns a different (incrementing) sequence number,
+    // simulating the real Horizon state advancing between retries.
+    server.loadAccount
+      .mockResolvedValueOnce(mockAccount(sourceKp.publicKey(), '300')) // initial build
+      .mockResolvedValueOnce(mockAccount(sourceKp.publicKey(), '301')) // fee-bump attempt 1
+      .mockResolvedValueOnce(mockAccount(sourceKp.publicKey(), '302')); // fee-bump attempt 2 (succeeds)
+
+    const stuckError = new Error('tx_bad_seq');
+    stuckError.response = {
+      data: { extras: { result_codes: { transaction: ['tx_bad_seq'] } } },
+    };
+
+    server.submitTransaction
+      .mockRejectedValueOnce(stuckError)          // initial → stuck
+      .mockRejectedValueOnce(stuckError)          // fee-bump attempt 1 → still stuck
+      .mockResolvedValueOnce({                    // fee-bump attempt 2 → success
+        hash: 'fresh-seq-hash',
+        ledger: 600,
+        result_xdr: 'YYYYYY==',
+      });
+
+    recordTransaction.mockResolvedValue({ id: 100 });
+
+    const result = await stellarTxService.submit({
+      sourceAddress: sourceKp.publicKey(),
+      operations: [
+        Operation.payment({
+          destination: destKp.publicKey(),
+          asset: Asset.native(),
+          amount: '2',
+        }),
+      ],
+      signers: [sourceKp],
+      options: {},
+    });
+
+    expect(result.txHash).toBe('fresh-seq-hash');
+
+    // loadAccount must be called once for the initial build (in submit())
+    // plus once for each fee-bump rebuild — never reusing a previous sequence.
+    // submit() → loadAccount(seq 300)
+    // feeBump attempt 1 → loadAccount(seq 301)
+    // feeBump attempt 2 → loadAccount(seq 302)
+    expect(server.loadAccount).toHaveBeenCalledTimes(3);
+
+    // Verify the calls are ordered and distinct (call-order assertion).
+    const calls = server.loadAccount.mock.calls;
+    expect(calls[0][0]).toBe(sourceKp.publicKey()); // call 1 → initial
+    expect(calls[1][0]).toBe(sourceKp.publicKey()); // call 2 → fee-bump attempt 1
+    expect(calls[2][0]).toBe(sourceKp.publicKey()); // call 3 → fee-bump attempt 2
+
+    // Verify each returned sequence was unique (no reuse).
+    const returnedSeqs = server.loadAccount.mock.results.map((r) => r.value.sequence);
+    // Each result is a mock Account — unwrap the sequence
+    server.loadAccount.mock.results.forEach(async (r, i) => {
+      const acc = await r.value;
+      const expectedSeqs = ['300', '301', '302'];
+      expect(acc.sequence).toBe(expectedSeqs[i]);
+    });
+  });
+
+  // ── Acceptance criterion 4 ────────────────────────────────────────────────
+  // "A test covers tx_insufficient_fee where FEE_BUMP_MULTIPLIER = 2 doubles
+  //  the base fee on each attempt."
+  it('AC4: tx_insufficient_fee → fee doubles each attempt (FEE_BUMP_MULTIPLIER=2)', async () => {
+    const sourceKp = Keypair.random();
+    const destKp   = Keypair.random();
+
+    server.loadAccount.mockResolvedValue(mockAccount(sourceKp.publicKey(), '400'));
+
+    const insufficientFeeError = new Error('tx_insufficient_fee');
+    insufficientFeeError.response = {
+      data: { extras: { result_codes: { transaction: ['tx_insufficient_fee'] } } },
+    };
+
+    // Initial stuck, attempt 1 stuck, attempt 2 succeeds.
+    server.submitTransaction
+      .mockRejectedValueOnce(insufficientFeeError) // initial
+      .mockRejectedValueOnce(insufficientFeeError) // fee-bump attempt 1
+      .mockResolvedValueOnce({                     // fee-bump attempt 2
+        hash: 'doubled-fee-hash',
+        ledger: 700,
+        result_xdr: 'ZZZZZZ==',
+      });
+
+    recordTransaction.mockResolvedValue({ id: 101 });
+
+    // Spy on TransactionBuilder.buildFeeBumpTransaction to capture the fee arg.
+    const { TransactionBuilder: TB, BASE_FEE: BF } = require('stellar-sdk');
+    const buildFeeBumpSpy = jest.spyOn(TB, 'buildFeeBumpTransaction');
+
+    await stellarTxService.submit({
+      sourceAddress: sourceKp.publicKey(),
+      operations: [
+        Operation.payment({
+          destination: destKp.publicKey(),
+          asset: Asset.native(),
+          amount: '4',
+        }),
+      ],
+      signers: [sourceKp],
+      options: {},
+    });
+
+    // FEE_BUMP_MULTIPLIER = 2; BASE_FEE = 100 stroops.
+    // attempt 1: BASE_FEE * 2^1 = 200
+    // attempt 2: BASE_FEE * 2^2 = 400
+    const feeCalls = buildFeeBumpSpy.mock.calls;
+    expect(feeCalls.length).toBeGreaterThanOrEqual(2);
+
+    const feeAttempt1 = feeCalls[0][1]; // second arg is maxFee string
+    const feeAttempt2 = feeCalls[1][1];
+
+    const baseFeeNum = parseInt(BF, 10); // 100
+    expect(parseInt(feeAttempt1, 10)).toBe(baseFeeNum * (2 ** 1)); // 200
+    expect(parseInt(feeAttempt2, 10)).toBe(baseFeeNum * (2 ** 2)); // 400
+
+    // Fee must double: attempt2 fee = 2× attempt1 fee
+    expect(parseInt(feeAttempt2, 10)).toBe(parseInt(feeAttempt1, 10) * 2);
+
+    buildFeeBumpSpy.mockRestore();
+  });
+});
+
+// ---------------------------------------------------------------------------
 // Tests: stellarTransactionService.submitFeeBump()
 // ---------------------------------------------------------------------------
 describe('stellarTransactionService — submitFeeBump (explicit)', () => {

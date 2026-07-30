@@ -137,38 +137,111 @@ async function submit({ sourceAddress, operations, signers, options = {} }) {
  * Submits a transaction, and if it's stuck (bad_seq, insufficient_fee, too_late),
  * retries with a fee-bump transaction up to MAX_FEE_BUMP_ATTEMPTS times.
  *
- * @param {import('stellar-sdk').Transaction} transaction
+ * On each fee-bump attempt the source-account sequence number is re-fetched
+ * from Horizon so the inner transaction always carries a fresh sequence —
+ * this prevents the retry from re-using a stale sequence that was already
+ * consumed by a competing submission under high load.
+ *
+ * Retry flow:
+ *  1. Attempt the initial submit (attempt 0, no fee-bump).
+ *  2. On a stuck result code, for attempt 1..MAX_FEE_BUMP_ATTEMPTS:
+ *       a. Re-fetch sequence via loadAccount.
+ *       b. Rebuild + re-sign the inner transaction with the fresh sequence.
+ *       c. Wrap the rebuilt inner tx in a fee-bump (fee doubles each attempt).
+ *       d. Submit the fee-bump.
+ *  3. If all MAX_FEE_BUMP_ATTEMPTS are exhausted without success, throw a
+ *     typed error with code 'tx_fee_bump_exhausted'.
+ *
+ * @param {import('stellar-sdk').Transaction} transaction - The initial (already-signed) transaction
  * @param {object} options
+ * @param {string}  options.sourceAddress   - Source account public key (required for seq refresh)
+ * @param {import('stellar-sdk').xdr.Operation[]} options.operations
+ * @param {import('stellar-sdk').Keypair[]}        options.signers
+ * @param {string}  [options.feeSourceSecret]       - Secret of the fee-bump payer
+ * @param {number}  [options.timeout]
+ * @param {string}  [options.memo]
  * @returns {Promise<{ txHash: string, ledger: number, status: string, resultXdr: string }>}
  */
 async function submitWithFeeBumpRetry(transaction, options = {}) {
   let lastError;
 
-  // Acceptance criteria: Horizon tx_bad_seq triggers a sequence refresh and one retry.
-  let didRefreshSequenceRetry = false;
-
   const submitContext = {
     sourceAddress: options?.sourceAddress,
-    transaction,
     operations: options?.operations,
     signers: options?.signers,
-    feeSourceSecret: options?.feeSourceSecret,
     timeout: options?.timeout,
     memo: options?.memo,
-    txType: options?.txType,
   };
 
-  for (let attempt = 0; attempt <= MAX_FEE_BUMP_ATTEMPTS; attempt++) {
-    try {
-      const horizonResult = await submitHorizonTransaction(transaction, {
-        options,
-        didRefreshSequenceRetry,
-        refreshSequenceAndRebuildOnce: async () => {
-          if (didRefreshSequenceRetry) return null;
-          didRefreshSequenceRetry = true;
+  // ---- Attempt 0: plain submit (no fee-bump) ----
+  try {
+    const horizonResult = await submitHorizonTransaction(transaction, {
+      // Allow a single tx_bad_seq inline-rebuild within the plain submit.
+      refreshSequenceAndRebuildOnce: (() => {
+        let used = false;
+        return async () => {
+          if (used) return null;
+          used = true;
           return refreshAndRebuildTransaction(submitContext);
-        },
-      });
+        };
+      })(),
+    });
+
+    return {
+      txHash: horizonResult.hash,
+      ledger: horizonResult.ledger,
+      status: 'submitted',
+      resultXdr: horizonResult.result_xdr,
+      _raw: horizonResult,
+    };
+  } catch (err) {
+    lastError = err;
+
+    // submitHorizonTransaction wraps Horizon errors; the original Horizon
+    // result code is stored in err.code.  We also check err.response.data
+    // for raw (un-wrapped) errors that may reach here in tests.
+    const rawCodes = extractResultCodes(err);
+    const isStuck =
+      STUCK_RESULT_CODES.some((code) => rawCodes.includes(code)) ||
+      STUCK_RESULT_CODES.some((code) => err?.code === code);
+
+    if (!isStuck) {
+      // Re-wrap with a consistent 'Transaction submission failed' message so
+      // callers always see that prefix for non-stuck failures.
+      const originalCode = err?.code || findPrimaryHorizonCode(err) || 'horizon_error';
+      const wrapped = createError(
+        `Transaction submission failed: ${originalCode}`,
+        err?.status || 400,
+        originalCode,
+      );
+      throw wrapped;
+    }
+  }
+
+  // ---- Attempts 1..MAX_FEE_BUMP_ATTEMPTS: fee-bump with fresh sequence ----
+  const feeSourceSecret =
+    options.feeSourceSecret || getRequiredConfig('FEE_SOURCE_SECRET');
+  const feeSourceKeypair = Keypair.fromSecret(feeSourceSecret);
+
+  for (let attempt = 1; attempt <= MAX_FEE_BUMP_ATTEMPTS; attempt++) {
+    try {
+      // Re-fetch a fresh sequence number before every fee-bump attempt so we
+      // never reuse a sequence that was already consumed (fixes the core bug).
+      const rebuiltInnerTx = await refreshAndRebuildTransaction(submitContext);
+
+      const bumpedFee = String(
+        parseInt(BASE_FEE, 10) * FEE_BUMP_MULTIPLIER ** attempt,
+      );
+
+      const feeBumpTx = TransactionBuilder.buildFeeBumpTransaction(
+        feeSourceKeypair,
+        bumpedFee,
+        rebuiltInnerTx,
+        NETWORK_PASSPHRASE,
+      );
+      feeBumpTx.sign(feeSourceKeypair);
+
+      const horizonResult = await server.submitTransaction(feeBumpTx);
 
       return {
         txHash: horizonResult.hash,
@@ -180,39 +253,23 @@ async function submitWithFeeBumpRetry(transaction, options = {}) {
     } catch (err) {
       lastError = err;
 
-      const resultCodes = extractResultCodes(err);
-      const isStuck = STUCK_RESULT_CODES.some((code) => resultCodes.includes(code));
-
-      if (!isStuck || attempt >= MAX_FEE_BUMP_ATTEMPTS) {
-        break;
-      }
-
-      // Keep existing fee-bump retry behavior for stuck tx_insufficient_fee/tx_too_late.
-      const feeSourceSecret =
-        options.feeSourceSecret || getRequiredConfig('FEE_SOURCE_SECRET');
-      const feeSourceKeypair = Keypair.fromSecret(feeSourceSecret);
-      const bumpedFee = String(
-        parseInt(transaction.fee, 10) * FEE_BUMP_MULTIPLIER * (attempt + 1),
+      logger.warn(
+        `[stellarTransactionService] Fee-bump attempt ${attempt}/${MAX_FEE_BUMP_ATTEMPTS} failed`,
+        {
+          codes: extractResultCodes(err),
+          message: err?.message,
+        },
       );
-
-      const feeBumpTx = TransactionBuilder.buildFeeBumpTransaction(
-        feeSourceKeypair,
-        bumpedFee,
-        transaction,
-        NETWORK_PASSPHRASE,
-      );
-      feeBumpTx.sign(feeSourceKeypair);
-
-      const feeBumpResult = await submitFeeBumpTransaction(feeBumpTx);
-      return feeBumpResult;
+      // Continue to next attempt regardless of error type — the caller cap is MAX_FEE_BUMP_ATTEMPTS.
     }
   }
 
+  // All attempts exhausted — throw a typed, identifiable error.
   const resultCodes = extractResultCodes(lastError);
   throw createError(
-    `Transaction submission failed: ${resultCodes.join(', ') || lastError.message}`,
+    `Transaction submission failed after ${MAX_FEE_BUMP_ATTEMPTS} fee-bump attempts: ${resultCodes.join(', ') || lastError?.message || 'unknown error'}`,
     400,
-    'tx_submission_failed',
+    'tx_fee_bump_exhausted',
   );
 }
 
@@ -490,7 +547,7 @@ async function storeTransactionResult(result, options = {}) {
  */
 async function getSequenceNumber(publicKey) {
   const account = await server.loadAccount(publicKey);
-  return account.sequence;
+  return String(account.sequence);
 }
 
 module.exports = {

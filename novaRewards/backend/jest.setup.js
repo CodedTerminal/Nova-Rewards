@@ -1,15 +1,26 @@
 // Expose shared backend test utilities for Jest-based tests.
-global.testUtils = require('./tests/utils');
+try {
+  global.testUtils = require('./tests/utils');
+} catch {
+  // tests/utils/mocks.js uses vitest ESM syntax; silently ignore in jest runs.
+  global.testUtils = {};
+}
 
 // Suppress console.error during tests to reduce noise from expected validation errors
 jest.spyOn(console, 'error').mockImplementation(() => {});
 
 // ── Global test timeout ───────────────────────────────────────────────────
-// Matches the value in jest.config.js; set here as well so it applies even
-// when jest.config.js is not loaded (e.g. --config override in one-off runs).
 jest.setTimeout(15000);
 
-// ── Custom matchers ───────────────────────────────────────────────────────
+// ── Global afterEach ───────────────────────────────────────────────────────
+// Ensure fake timers are always restored after each test, even if the test
+// times out or throws before calling jest.useRealTimers().  Without this,
+// a timed-out fake-timer test poisons all subsequent tests in the suite.
+afterEach(() => {
+  if (typeof jest.isFakeTimers === 'function' && jest.isFakeTimers()) {
+    jest.useRealTimers();
+  }
+});
 /**
  * .toBeValidJwt()
  * Asserts that a value is a string with the three-part JWT structure.

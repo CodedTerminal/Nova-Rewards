@@ -46,4 +46,9 @@ module.exports = async function globalSetup() {
   // ── Field-level encryption (#651) ────────────────────────────────────────
   // Test key: 64 hex chars = 32 bytes. NOT for production use.
   process.env.FIELD_ENCRYPTION_KEY  = '0000000000000000000000000000000000000000000000000000000000000001';
+
+  // ── Fee-bump source (stellarTransactionService) ───────────────────────────
+  // Test secret for fee-bump transaction signing. NOT for production use.
+  // Matches the DISTRIBUTION_SECRET used in other test fixtures.
+  process.env.FEE_SOURCE_SECRET     = 'SAMTF66GZNEHZUEEAYCSTI6NKDVDQDM6X3B4LYPTW4FRHI2E4WO6S5E6';
 };

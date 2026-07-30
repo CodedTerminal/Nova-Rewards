@@ -10,6 +10,7 @@
  *                  Requires DATABASE_URL pointing to a test database.
  */
 
+const sharedConfig = {
   // ── Discovery ────────────────────────────────────────────────────────────
   // Pact tests live under pact/ and are excluded here so `npm test` does not
   // run them. Use `npx jest --testPathPattern="pact/"` to run them explicitly.
